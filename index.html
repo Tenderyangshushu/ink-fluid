@@ -1,0 +1,324 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>水墨流体 - Ink Fluid</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #000;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    height: 100vh;
+    overflow: hidden;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    cursor: crosshair;
+    user-select: none;
+  }
+  canvas {
+    display: block;
+    touch-action: none;
+    -webkit-touch-callout: none;
+  }
+  .hint {
+    position: fixed;
+    bottom: 40px;
+    left: 50%;
+    transform: translateX(-50%);
+    color: rgba(255,255,255,0.35);
+    font-size: 0.85rem;
+    letter-spacing: 0.05em;
+    pointer-events: none;
+    z-index: 10;
+    transition: opacity 1.5s;
+  }
+  .color-picker {
+    position: fixed;
+    top: 20px;
+    right: 20px;
+    display: flex;
+    gap: 8px;
+    z-index: 20;
+    pointer-events: auto;
+    isolation: isolate;
+  }
+  .color-dot {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    cursor: pointer;
+    border: 2px solid transparent;
+    transition: all 0.2s;
+    box-shadow: 0 0 10px currentColor;
+    touch-action: manipulation;
+  }
+  .color-dot:hover, .color-dot.active {
+    border-color: #fff;
+    transform: scale(1.2);
+  }
+
+  @media (max-width: 600px) {
+    .hint { bottom: 80px; font-size: 0.7rem; }
+    .color-picker { top: 10px; right: 10px; gap: 6px; }
+    .color-dot { width: 28px; height: 28px; }
+  }
+
+  /* 笔刷大小按钮（手机没有滚轮） */
+  .brush-controls {
+    position: fixed;
+    bottom: 24px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    z-index: 20;
+    pointer-events: auto;
+    isolation: isolate;
+    background: rgba(20,20,40,0.85);
+    border: 1px solid rgba(255,255,255,0.2);
+    border-radius: 20px;
+    padding: 8px 16px;
+  }
+  .brush-controls button {
+    background: rgba(255,255,255,0.08);
+    border: 1px solid rgba(255,255,255,0.15);
+    color: #ccd;
+    padding: 10px 14px;
+    border-radius: 10px;
+    cursor: pointer;
+    font-size: 0.85rem;
+    min-height: 40px;
+    min-width: 44px;
+    touch-action: manipulation;
+    font-family: inherit;
+  }
+  .brush-controls button:active {
+    background: rgba(255,255,255,0.2);
+    transform: scale(0.93);
+  }
+  .brush-controls .brush-label {
+    color: #ccf;
+    font-size: 0.85rem;
+    min-width: 44px;
+    text-align: center;
+    font-weight: bold;
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hint" id="hint">🖌 按住拖动 &nbsp;|&nbsp; 空格清屏</div>
+<div class="color-picker" id="picker"></div>
+<div class="brush-controls" id="brushControls">
+  <button id="brushDown">−笔</button>
+  <span class="brush-label" id="brushLabel">40px</span>
+  <button id="brushUp">+笔</button>
+</div>
+<script>
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  let W, H;
+
+  // Two canvases for double-buffered fluid sim
+  const offA = document.createElement('canvas');
+  const offB = document.createElement('canvas');
+  let ctxA, ctxB;
+
+  let brushSize = 40;
+  let hue = Math.random() * 360;
+  let active = false;
+  let px, py;
+  let lastHue = hue;
+
+  const COLORS = [
+    [0, 200, 255],    // cyan
+    [255, 80, 150],   // pink
+    [100, 200, 100],  // green
+    [255, 180, 40],   // orange
+    [160, 100, 255],  // purple
+    [255, 60, 60],    // red
+    [40, 200, 220],   // teal
+    [255, 220, 60],   // gold
+  ];
+  let currentPalette = COLORS[Math.floor(Math.random() * COLORS.length)];
+
+  function resize() {
+    W = canvas.width = offA.width = offB.width = window.innerWidth;
+    H = canvas.height = offA.height = offB.height = window.innerHeight;
+    ctxA = offA.getContext('2d', { willReadFrequently: true });
+    ctxB = offB.getContext('2d', { willReadFrequently: true });
+    ctxA.fillStyle = '#000';
+    ctxA.fillRect(0, 0, W, H);
+    ctxB.fillStyle = '#000';
+    ctxB.fillRect(0, 0, W, H);
+  }
+
+  function hsv2rgb(h, s, v) {
+    const f = (n) => {
+      const k = (n + h / 60) % 6;
+      return v - v * s * Math.max(0, Math.min(k, 4 - k, 1));
+    };
+    return [Math.round(f(5) * 255), Math.round(f(3) * 255), Math.round(f(1) * 255)];
+  }
+
+  // Add ink/dye at position
+  function addInk(x, y, dx, dy, size) {
+    const ctx = ctxA;
+    const s = size * (0.7 + Math.random() * 0.6);
+    const speed = Math.sqrt(dx * dx + dy * dy);
+    const intensity = Math.min(1, speed * 0.05 + 0.3);
+
+    // Color cycling
+    hue += 0.5 + Math.random() * 2;
+    const [r, g, b] = hsv2rgb(hue % 360, 0.8, intensity);
+
+    // Radial gradient for soft ink spot
+    const grad = ctx.createRadialGradient(x, y, 0, x, y, s);
+    grad.addColorStop(0, `rgba(${r},${g},${b},0.9)`);
+    grad.addColorStop(0.4, `rgba(${r},${g},${b},0.5)`);
+    grad.addColorStop(0.7, `rgba(${r},${g},${b},0.15)`);
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.arc(x, y, s, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Add some velocity
+    if (speed > 0.5) {
+      const velX = dx * 0.3;
+      const velY = dy * 0.3;
+      ctx.fillStyle = `rgba(${r},${g},${b},0.3)`;
+      ctx.beginPath();
+      ctx.arc(x + velX, y + velY, s * 0.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Fluid simulation step - blur + fade for diffusion
+  function fluidStep() {
+    // Copy A to B with blur (diffusion)
+    ctxB.save();
+    ctxB.filter = 'blur(3px) brightness(0.995)';
+    ctxB.drawImage(offA, 0, 0);
+    ctxB.restore();
+
+    // Copy back
+    ctxA.save();
+    ctxA.filter = 'none';
+    ctxA.drawImage(offB, 0, 0);
+    ctxA.restore();
+
+    // Render to main canvas
+    ctx.drawImage(offA, 0, 0);
+
+    // Subtle vignette
+    const vignette = ctx.createRadialGradient(W/2, H/2, W*0.35, W/2, H/2, W*0.75);
+    vignette.addColorStop(0, 'rgba(0,0,0,0)');
+    vignette.addColorStop(1, 'rgba(0,0,0,0.15)');
+    ctx.fillStyle = vignette;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  function animate() {
+    fluidStep();
+    requestAnimationFrame(animate);
+  }
+
+  // --- Events ---
+  canvas.addEventListener('pointerdown', (e) => {
+    active = true;
+    px = e.clientX;
+    py = e.clientY;
+    hue = Math.random() * 360;
+    addInk(e.clientX, e.clientY, 0, 0, brushSize * 1.5);
+  });
+
+  canvas.addEventListener('pointermove', (e) => {
+    if (!active) return;
+    const dx = e.clientX - px;
+    const dy = e.clientY - py;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+
+    // Interpolate points along the path for smooth ink
+    const steps = Math.ceil(dist / 8);
+    for (let i = 0; i < steps; i++) {
+      const t = i / steps;
+      const ix = px + dx * t;
+      const iy = py + dy * t;
+      addInk(ix, iy, dx, dy, brushSize);
+    }
+
+    px = e.clientX;
+    py = e.clientY;
+  });
+
+  canvas.addEventListener('pointerup', () => { active = false; });
+  canvas.addEventListener('pointerleave', () => { active = false; });
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    brushSize = Math.max(8, Math.min(150, brushSize + (e.deltaY > 0 ? -8 : 8)));
+    document.getElementById('brushLabel').textContent = `${brushSize}px`;
+  }, { passive: false });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Space') {
+      e.preventDefault();
+      ctxA.fillStyle = '#000';
+      ctxA.fillRect(0, 0, W, H);
+    }
+  });
+
+  window.addEventListener('resize', resize);
+
+  // Color picker
+  const picker = document.getElementById('picker');
+  COLORS.forEach(([r,g,b], i) => {
+    const dot = document.createElement('div');
+    dot.className = 'color-dot';
+    dot.style.backgroundColor = `rgb(${r},${g},${b})`;
+    dot.style.color = `rgb(${r},${g},${b})`;
+    if (i === 0) dot.classList.add('active');
+    const selectDot = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      document.querySelectorAll('.color-dot').forEach(d => d.classList.remove('active'));
+      dot.classList.add('active');
+      currentPalette = COLORS[i];
+      hue = Math.random() * 360;
+    };
+    dot.addEventListener('touchstart', selectDot, { passive: false });
+    dot.addEventListener('click', selectDot);
+    picker.appendChild(dot);
+  });
+
+  // Brush size buttons (for mobile — no scroll wheel)
+  function updateBrush(delta) {
+    brushSize = Math.max(8, Math.min(150, brushSize + delta));
+    document.getElementById('brushLabel').textContent = `${brushSize}px`;
+  }
+  function bindBrush(id, delta) {
+    const el = document.getElementById(id);
+    const handler = (e) => { e.preventDefault(); e.stopPropagation(); updateBrush(delta); };
+    el.addEventListener('touchstart', handler, { passive: false });
+    el.addEventListener('click', handler);
+  }
+  bindBrush('brushDown', -10);
+  bindBrush('brushUp', 10);
+
+  // Fade hint
+  setTimeout(() => {
+    const h = document.getElementById('hint');
+    h.style.opacity = '0';
+    setTimeout(() => h.remove(), 1500);
+  }, 20000);
+
+  resize();
+  requestAnimationFrame(animate);
+</script>
+</body>
+</html>
